@@ -1,0 +1,513 @@
+// ==UserScript==
+// @name         GeoFS 4.0 Disable ATC
+// @namespace    local.geofs.disable-atc
+// @version      1.0.0
+// @description  Cleanly disables the built-in automated ATC, ATIS, subtitles, and ATC radio audio introduced in GeoFS 4.0. Press Alt+Shift+A to toggle ATC back on/off anytime.
+// @match        https://www.geo-fs.com/geofs.php*
+// @match        https://*.geo-fs.com/geofs.php*
+// @icon         https://www.google.com/s2/favicons?sz=64&domain=geo-fs.com
+// @grant        none
+// @run-at       document-start
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // Prevent double-initialization if pasted/loaded more than once
+    if (window.geofsDisableATC && window.geofsDisableATC.__installed) {
+        window.geofsDisableATC.disableATC();
+        return;
+    }
+
+    // --- Configuration ---
+    const CONFIG = {
+        disableOnLoad: true,       // Automatically disable ATC when GeoFS 4.0 loads
+        persistPreference: true,   // Keep geofs.preferences.atc.level synced to 0 (Off)
+        lockDisabled: true,        // Block autoStart, aircraft changes, COMOn, or sliders from turning ATC back on while disabler is active
+        turnOffCOMRadio: false,    // Set true to also click/power off COM1 radio on load
+        hideSubtitles: true,       // Hide .geofs-atc-subtitles overlay
+        hidePreferencesUI: false,  // Set true to hide the "Air Traffic Control" section in Options -> Audio
+        hideMapDock: true,         // Hide .geofs-atc-map-dock if enabled
+        hideMapComChips: false,    // Set true to hide Tower/ATIS quick-tune chips inside map runway popups
+        toggleHotkey: true,        // Alt+Shift+A toggles the disabler on/off live
+        showToast: true,           // Show a brief notification when toggling with the hotkey
+        debug: false               // Log internal actions to DevTools console
+    };
+
+    const STYLE_ID = 'geofs-disable-atc-style';
+    const TOAST_ID = 'geofs-disable-atc-toast';
+    const POLL_INTERVAL_MS = 100;
+    const POLL_TIMEOUT_MS = 30000;
+
+    let active = CONFIG.disableOnLoad;
+    let patched = false;
+    let previousLevel = 3; // GeoFS 4.0 default is 3 ("Traffic")
+    let origAutoStart = true;
+    let origAudioEnabled = true;
+    let toastTimer = null;
+    const orig = {};
+
+    function log(...args) {
+        if (CONFIG.debug) {
+            console.log('[GeoFS Disable ATC]', ...args);
+        }
+    }
+
+    function buildCSS() {
+        const selectors = [];
+        if (CONFIG.hideSubtitles) {
+            selectors.push('.geofs-atc-subtitles', '.geofs-atc-subtitle');
+        }
+        if (CONFIG.hidePreferencesUI) {
+            selectors.push('.geofs-atc-preferences');
+        }
+        if (CONFIG.hideMapDock) {
+            selectors.push('.geofs-atc-map-dock');
+        }
+        if (CONFIG.hideMapComChips) {
+            selectors.push('.geofs-map-com-chipIcon');
+        }
+        if (selectors.length === 0) {
+            return '';
+        }
+        return `${selectors.join(',\n')} {\n    display: none !important;\n    visibility: hidden !important;\n    pointer-events: none !important;\n}\n`;
+    }
+
+    function applyStyles() {
+        const existing = document.getElementById(STYLE_ID);
+        if (!active) {
+            if (existing) existing.remove();
+            return;
+        }
+        const css = buildCSS();
+        if (!css) {
+            if (existing) existing.remove();
+            return;
+        }
+        const target = document.head || document.documentElement;
+        if (!target) return;
+        if (existing) {
+            if (existing.textContent !== css) {
+                existing.textContent = css;
+            }
+            return;
+        }
+        const style = document.createElement('style');
+        style.id = STYLE_ID;
+        style.textContent = css;
+        target.appendChild(style);
+    }
+
+    function showToast(message) {
+        if (!CONFIG.showToast) return;
+        // Prefer native GeoFS notification if available
+        if (window.ui && window.ui.notification && typeof window.ui.notification.show === 'function') {
+            try {
+                window.ui.notification.show(message);
+                return;
+            } catch (_) {
+                // Fall back to custom toast below
+            }
+        }
+        const parent = document.body || document.documentElement;
+        if (!parent) return;
+        let el = document.getElementById(TOAST_ID);
+        if (!el) {
+            el = document.createElement('div');
+            el.id = TOAST_ID;
+            el.style.cssText = [
+                'position: fixed',
+                'top: 20px',
+                'left: 50%',
+                'transform: translateX(-50%)',
+                'z-index: 99999',
+                'padding: 8px 16px',
+                'border-radius: 6px',
+                'background: rgba(20, 24, 30, 0.9)',
+                'color: #fff',
+                'font: 600 13px/1.3 system-ui, -apple-system, sans-serif',
+                'box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35)',
+                'pointer-events: none',
+                'transition: opacity 0.2s ease'
+            ].join(';');
+            parent.appendChild(el);
+        }
+        el.textContent = message;
+        el.style.opacity = '1';
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+            if (el) el.style.opacity = '0';
+        }, 2200);
+    }
+
+    function clearSubtitleNodes() {
+        const nodes = document.querySelectorAll('.geofs-atc-subtitle');
+        nodes.forEach((node) => node.remove());
+    }
+
+    function getCurrentLevel() {
+        const atc = window.geofs && window.geofs.ATC;
+        if (!atc) return 0;
+        if (typeof atc.level === 'function') {
+            try {
+                const lvl = Number(atc.level());
+                if (!Number.isNaN(lvl)) return lvl;
+            } catch (_) {}
+        }
+        const prefLvl = window.geofs.preferences && window.geofs.preferences.atc && window.geofs.preferences.atc.level;
+        return typeof prefLvl === 'number' ? prefLvl : 0;
+    }
+
+    function enforceDisabled() {
+        const geofs = window.geofs;
+        if (!geofs || !geofs.ATC) return;
+
+        const atc = geofs.ATC;
+        const audio = geofs.ATCAudio;
+
+        // Remember a non-zero level so toggling back on restores the user's mode
+        const currentLvl = getCurrentLevel();
+        if (currentLvl > 0) {
+            previousLevel = currentLvl;
+        }
+
+        atc.autoStart = false;
+        atc.enabled = false;
+        if (Array.isArray(atc.queue)) {
+            atc.queue.length = 0;
+        }
+        if ('atis' in atc) {
+            atc.atis = null;
+        }
+
+        if (audio) {
+            audio.enabled = false;
+            if (typeof audio.stop === 'function') {
+                try { audio.stop(); } catch (_) {}
+            }
+        }
+
+        if (typeof orig.stop === 'function') {
+            try { orig.stop.call(atc); } catch (_) {}
+        } else if (typeof atc.stop === 'function') {
+            try { atc.stop(); } catch (_) {}
+        }
+
+        if (CONFIG.persistPreference && typeof orig.setLevel === 'function') {
+            try { orig.setLevel.call(atc, 0); } catch (_) {}
+        }
+
+        if (atc.ui) {
+            if (typeof atc.ui.hideSubtitle === 'function') {
+                try { atc.ui.hideSubtitle(); } catch (_) {}
+            }
+            if (typeof atc.ui.setEnabled === 'function') {
+                try { atc.ui.setEnabled(false); } catch (_) {}
+            }
+            if (typeof atc.ui.levelLabel === 'function') {
+                try { atc.ui.levelLabel(); } catch (_) {}
+            }
+            if (typeof atc.ui.syncPreferences === 'function') {
+                try { atc.ui.syncPreferences(); } catch (_) {}
+            }
+        }
+
+        if (CONFIG.hideSubtitles) {
+            clearSubtitleNodes();
+        }
+
+        if (CONFIG.turnOffCOMRadio && geofs.radio && geofs.radio.units && geofs.radio.units.COM1) {
+            if (geofs.radio.units.COM1.isOn !== false && typeof geofs.radio.toggleCOM === 'function') {
+                try { geofs.radio.toggleCOM('COM1'); } catch (_) {}
+            }
+        }
+
+        applyStyles();
+        log('ATC disabled');
+    }
+
+    function patchGeoFS() {
+        const geofs = window.geofs;
+        if (patched || !geofs || !geofs.ATC) return false;
+
+        if (typeof geofs.version !== 'undefined' && Number(geofs.version) < 4) {
+            log(`GeoFS version ${geofs.version} detected (< 4); skipping ATC patch.`);
+            return true;
+        }
+
+        const atc = geofs.ATC;
+        const audio = geofs.ATCAudio;
+        const atcUI = atc.ui;
+
+        origAutoStart = typeof atc.autoStart === 'boolean' ? atc.autoStart : true;
+        const lvl = getCurrentLevel();
+        if (lvl > 0) {
+            previousLevel = lvl;
+        } else if (atc.preferenceDefaults && typeof atc.preferenceDefaults.level === 'number' && atc.preferenceDefaults.level > 0) {
+            previousLevel = atc.preferenceDefaults.level;
+        }
+
+        // Save originals once
+        orig.init = atc.init;
+        orig.start = atc.start;
+        orig.stop = atc.stop;
+        orig.update = atc.update;
+        orig.updateAtis = atc.updateAtis;
+        orig.pump = atc.pump;
+        orig.emit = atc.emit;
+        orig.sayAgain = atc.sayAgain;
+        orig.setLevel = atc.setLevel;
+
+        if (typeof orig.init === 'function') {
+            atc.init = function (...args) {
+                if (active) {
+                    this.autoStart = false;
+                }
+                const res = orig.init.apply(this, args);
+                if (active) {
+                    enforceDisabled();
+                }
+                return res;
+            };
+        }
+
+        if (typeof orig.start === 'function') {
+            atc.start = function (...args) {
+                if (active && CONFIG.lockDisabled) {
+                    log('Blocked geofs.ATC.start()');
+                    this.enabled = false;
+                    if (this.ui && typeof this.ui.setEnabled === 'function') {
+                        try { this.ui.setEnabled(false); } catch (_) {}
+                    }
+                    return this;
+                }
+                return orig.start.apply(this, args);
+            };
+        }
+
+        if (typeof orig.update === 'function') {
+            atc.update = function (...args) {
+                if (active) return;
+                return orig.update.apply(this, args);
+            };
+        }
+
+        if (typeof orig.updateAtis === 'function') {
+            atc.updateAtis = function (...args) {
+                if (active) return;
+                return orig.updateAtis.apply(this, args);
+            };
+        }
+
+        if (typeof orig.pump === 'function') {
+            atc.pump = function (...args) {
+                if (active) {
+                    if (Array.isArray(this.queue)) this.queue.length = 0;
+                    return;
+                }
+                return orig.pump.apply(this, args);
+            };
+        }
+
+        if (typeof orig.emit === 'function') {
+            atc.emit = function (...args) {
+                if (active) return;
+                return orig.emit.apply(this, args);
+            };
+        }
+
+        if (typeof orig.sayAgain === 'function') {
+            atc.sayAgain = function (...args) {
+                if (active) return;
+                return orig.sayAgain.apply(this, args);
+            };
+        }
+
+        if (typeof orig.setLevel === 'function') {
+            atc.setLevel = function (value, ...rest) {
+                const numeric = Number(value) || 0;
+                if (active && CONFIG.lockDisabled && numeric > 0) {
+                    previousLevel = numeric;
+                    log(`Blocked geofs.ATC.setLevel(${value}); keeping Off (press Alt+Shift+A to re-enable ATC).`);
+                    if (this.ui && typeof this.ui.syncPreferences === 'function') {
+                        try { this.ui.syncPreferences(); } catch (_) {}
+                    }
+                    if (this.ui && typeof this.ui.levelLabel === 'function') {
+                        try { this.ui.levelLabel(); } catch (_) {}
+                    }
+                    return orig.setLevel.call(this, 0);
+                }
+                return orig.setLevel.apply(this, [value, ...rest]);
+            };
+        }
+
+        if (audio) {
+            origAudioEnabled = typeof audio.enabled === 'boolean' ? audio.enabled : true;
+            orig.audioWillPlay = audio.willPlay;
+            orig.audioSpeak = audio.speak;
+            orig.audioSpeakExchange = audio.speakExchange;
+            orig.audioPlaySpeech = audio.playSpeech;
+
+            if (typeof orig.audioWillPlay === 'function') {
+                audio.willPlay = function (...args) {
+                    if (active) return false;
+                    return orig.audioWillPlay.apply(this, args);
+                };
+            }
+            if (typeof orig.audioSpeak === 'function') {
+                audio.speak = function (...args) {
+                    if (active) return;
+                    return orig.audioSpeak.apply(this, args);
+                };
+            }
+            if (typeof orig.audioSpeakExchange === 'function') {
+                audio.speakExchange = function (...args) {
+                    if (active) return;
+                    return orig.audioSpeakExchange.apply(this, args);
+                };
+            }
+            if (typeof orig.audioPlaySpeech === 'function') {
+                audio.playSpeech = function (...args) {
+                    if (active) return;
+                    return orig.audioPlaySpeech.apply(this, args);
+                };
+            }
+        }
+
+        if (atcUI) {
+            orig.uiMessage = atcUI.message;
+            orig.uiShowSubtitle = atcUI.showSubtitle;
+
+            if (typeof orig.uiMessage === 'function') {
+                atcUI.message = function (...args) {
+                    if (active && CONFIG.hideSubtitles) return;
+                    return orig.uiMessage.apply(this, args);
+                };
+            }
+            if (typeof orig.uiShowSubtitle === 'function') {
+                atcUI.showSubtitle = function (...args) {
+                    if (active && CONFIG.hideSubtitles) return;
+                    return orig.uiShowSubtitle.apply(this, args);
+                };
+            }
+        }
+
+        patched = true;
+
+        if (active) {
+            enforceDisabled();
+        } else {
+            applyStyles();
+        }
+
+        return true;
+    }
+
+    function disableATC(notify = false) {
+        active = true;
+        applyStyles();
+        if (!patched) {
+            patchGeoFS();
+        }
+        enforceDisabled();
+        if (notify) {
+            showToast('ATC disabled (Alt+Shift+A to re-enable)');
+        }
+    }
+
+    function enableATC(notify = false) {
+        active = false;
+        applyStyles();
+        const geofs = window.geofs;
+        if (geofs && geofs.ATC) {
+            geofs.ATC.autoStart = origAutoStart;
+            if (geofs.ATCAudio) {
+                geofs.ATCAudio.enabled = origAudioEnabled;
+            }
+            const restoreLevel = previousLevel > 0
+                ? previousLevel
+                : ((geofs.ATC.preferenceDefaults && geofs.ATC.preferenceDefaults.level) || 3);
+            if (typeof orig.setLevel === 'function') {
+                try { orig.setLevel.call(geofs.ATC, restoreLevel); } catch (_) {}
+            } else if (typeof geofs.ATC.setLevel === 'function') {
+                try { geofs.ATC.setLevel(restoreLevel); } catch (_) {}
+            }
+            if (geofs.ATC.ui && typeof geofs.ATC.ui.syncPreferences === 'function') {
+                try { geofs.ATC.ui.syncPreferences(); } catch (_) {}
+            }
+        }
+        log('ATC re-enabled');
+        if (notify) {
+            showToast('ATC enabled (Alt+Shift+A to disable)');
+        }
+    }
+
+    function toggle(notify = true) {
+        if (active) {
+            enableATC(notify);
+        } else {
+            disableATC(notify);
+        }
+    }
+
+    function status() {
+        const geofs = window.geofs;
+        return {
+            active,
+            patched,
+            version: geofs ? geofs.version : undefined,
+            atcEnabled: Boolean(geofs && geofs.ATC && geofs.ATC.enabled),
+            atcLevel: getCurrentLevel(),
+            audioEnabled: Boolean(geofs && geofs.ATCAudio && geofs.ATCAudio.enabled),
+            com1On: Boolean(geofs && geofs.radio && geofs.radio.units && geofs.radio.units.COM1 && geofs.radio.units.COM1.isOn !== false)
+        };
+    }
+
+    // Keyboard shortcut: Alt+Shift+A
+    window.addEventListener('keydown', (e) => {
+        if (!CONFIG.toggleHotkey) return;
+        if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey) return;
+        if (e.code !== 'KeyA' && (!e.key || e.key.toLowerCase() !== 'a')) return;
+
+        const target = e.target;
+        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+            return;
+        }
+        e.preventDefault();
+        toggle(true);
+    }, true);
+
+    // Public console handle
+    window.geofsDisableATC = {
+        __installed: true,
+        config: CONFIG,
+        disableATC: () => disableATC(true),
+        enableATC: () => enableATC(true),
+        toggle: () => toggle(true),
+        status
+    };
+
+    // Inject hide styles early so subtitles don't flash before geofs.js finishes booting
+    applyStyles();
+    if (!document.head && !document.documentElement) {
+        document.addEventListener('DOMContentLoaded', applyStyles, { once: true });
+    }
+
+    // Poll until window.geofs.ATC is available
+    const startedAt = Date.now();
+    function waitForGeoFS() {
+        if (active) {
+            applyStyles();
+        }
+        if (patchGeoFS()) {
+            return;
+        }
+        if (Date.now() - startedAt < POLL_TIMEOUT_MS) {
+            setTimeout(waitForGeoFS, POLL_INTERVAL_MS);
+        } else {
+            log('Timed out waiting for window.geofs.ATC.');
+        }
+    }
+
+    waitForGeoFS();
+})();
